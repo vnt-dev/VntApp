@@ -18,14 +18,16 @@ public final class NetworkResult {
     private final int prefixLen;
     private final String gateway;
     private final String broadcast;
+    private final int virtualIpv6PrefixLen;
     private final List<String> routes;
 
     private NetworkResult(String ip, int prefixLen, String gateway, String broadcast,
-                          List<String> routes) {
+                          int virtualIpv6PrefixLen, List<String> routes) {
         this.ip = ip;
         this.prefixLen = prefixLen;
         this.gateway = gateway;
         this.broadcast = broadcast;
+        this.virtualIpv6PrefixLen = virtualIpv6PrefixLen;
         this.routes = Collections.unmodifiableList(new ArrayList<>(routes));
     }
 
@@ -56,6 +58,7 @@ public final class NetworkResult {
                 obj.getInt("prefix_len"),
                 obj.isNull("gateway") ? null : obj.getString("gateway"),
                 obj.isNull("broadcast") ? null : obj.getString("broadcast"),
+                obj.optInt("virtual_ipv6_prefix_len", 0),
                 routes
         );
     }
@@ -64,6 +67,7 @@ public final class NetworkResult {
     public int getPrefixLen() { return prefixLen; }
     public String getGateway() { return gateway; }
     public String getBroadcast() { return broadcast; }
+    public int getVirtualIpv6PrefixLen() { return virtualIpv6PrefixLen; }
 
     /** 规范化后的入站路由（CIDR,下一跳 格式）。 */
     public List<String> getRoutes() { return routes; }

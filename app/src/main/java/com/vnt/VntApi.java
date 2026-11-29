@@ -45,7 +45,9 @@ public final class VntApi {
             if ("null".equals(raw)) return null;
             JSONObject item = new JSONObject(raw);
             return new NetworkInfo(item.getString("ip"), item.getInt("prefix_len"),
-                    item.getString("gateway"), item.getString("broadcast"));
+                    item.getString("gateway"), item.getString("broadcast"),
+                    item.isNull("virtual_ipv6") ? null : item.getString("virtual_ipv6"),
+                    item.optInt("virtual_ipv6_prefix_len", 0));
         } catch (Exception error) { throw wrap("读取网络信息", error); }
     }
 
@@ -136,7 +138,8 @@ public final class VntApi {
     private static native String nativeGetPacketLoss(long handle, String ip);
     private static native String nativeGetTrafficInfo(long handle, String ip);
 
-    public record NetworkInfo(String ip, int prefixLen, String gateway, String broadcast) {}
+    public record NetworkInfo(String ip, int prefixLen, String gateway, String broadcast,
+                              String virtualIpv6, int virtualIpv6PrefixLen) {}
     public record NatInfo(String type, List<String> publicIps, String ipv6) {}
     public record ServerInfo(String address, boolean connected, Integer rtt, String version) {}
     public record PacketLoss(long sent, long received, double rate) {}

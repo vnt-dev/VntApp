@@ -20,18 +20,19 @@ final class VntState {
     final VntApi.NetworkInfo network;
     final List<String> tunnelListenAddresses;
     final List<String> dns;
+    final boolean vpnActive;
 
     VntState(Status status, String profileId, String profileName, String ip, String message, boolean allowIkev2,
              List<VntApi.ClientInfo> clients, List<VntApi.ServerInfo> servers,
              List<VntApi.RouteInfo> routes, VntApi.NatInfo nat, VntApi.NetworkInfo network) {
         this(status, profileId, profileName, ip, message, allowIkev2, clients, servers, routes,
-                nat, network, Collections.emptyList(), Collections.emptyList());
+                nat, network, Collections.emptyList(), Collections.emptyList(), false);
     }
 
     VntState(Status status, String profileId, String profileName, String ip, String message, boolean allowIkev2,
              List<VntApi.ClientInfo> clients, List<VntApi.ServerInfo> servers,
              List<VntApi.RouteInfo> routes, VntApi.NatInfo nat, VntApi.NetworkInfo network,
-             List<String> tunnelListenAddresses, List<String> dns) {
+             List<String> tunnelListenAddresses, List<String> dns, boolean vpnActive) {
         this.status = status;
         this.profileId = profileId;
         this.profileName = profileName;
@@ -45,6 +46,7 @@ final class VntState {
         this.network = network;
         this.tunnelListenAddresses = tunnelListenAddresses == null ? Collections.emptyList() : tunnelListenAddresses;
         this.dns = dns;
+        this.vpnActive = vpnActive;
     }
 
     static VntState stopped() {

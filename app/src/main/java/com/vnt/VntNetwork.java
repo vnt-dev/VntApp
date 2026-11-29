@@ -37,8 +37,9 @@ public final class VntNetwork {
 
     /** Ownership of a non-negative fd transfers to Rust, including failure paths. */
     public synchronized void startTun(int fd) throws VntException {
-        checkOpen();
-        if (!nativeStartTun(nativeHandle, fd)) throw new VntException("Rust 核心无法启动 TUN");
+        if (!nativeStartTun(closed ? -1L : nativeHandle, fd)) {
+            throw new VntException("Rust 核心无法启动 TUN");
+        }
     }
 
     /**
@@ -68,8 +69,7 @@ public final class VntNetwork {
      * Rust, including failure paths.
      */
     public ChangeApplyResult applyRuntimeChange(int fd) throws VntException {
-        checkOpen();
-        return ChangeApplyResult.fromJson(nativeApplyRuntimeChangeFd(nativeHandle, fd));
+        return ChangeApplyResult.fromJson(nativeApplyRuntimeChangeFd(closed ? -1L : nativeHandle, fd));
     }
 
     public synchronized VntApi getApi() throws VntException {

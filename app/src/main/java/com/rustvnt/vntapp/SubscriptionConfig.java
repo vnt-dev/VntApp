@@ -33,6 +33,7 @@ final class SubscriptionConfig {
         config.remove("outbound_interface");
         config.remove("ctrl_port");
         config.remove("no_nat");
+        config.remove("allow_reverse_proxy");
         config.put("subscription", subscription);
         config.put("subscription_instance_id", instanceId);
         return config;

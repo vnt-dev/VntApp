@@ -107,7 +107,7 @@ final class VntConfigStore {
                               boolean noTun, String peerAddress, String turn, String punchModel,
                               String outputRoutes, String inputRoutes, String subnetMapping,
                                boolean autoSyncSubnet, String certMode,
-                               String tunnelPort, String portMapping, boolean allowMapping,
+                               String tunnelPort, String portMapping, boolean allowMapping, boolean allowReverseProxy,
                                String udpStun, String tcpStun,
                                String dns) throws Exception {
             validateBasicConfig(server, code, ip);
@@ -134,6 +134,7 @@ final class VntConfigStore {
             config.put("device_mode", noTun ? "no" : "tun");
             config.put("auto_sync_subnet", autoSyncSubnet);
             config.put("allow_mapping", allowMapping);
+            config.put("allow_reverse_proxy", allowReverseProxy);
             config.put("cert_mode", certMode.trim().isEmpty() ? "skip" : certMode.trim());
             if (!tunnelPort.trim().isEmpty()) {
                 int port = Integer.parseInt(tunnelPort.trim());
@@ -234,7 +235,7 @@ final class VntConfigStore {
             return create(code, String.join("\n", servers), code, password, deviceId, Build.MODEL,
                     "", mtu, false, false, false, false, false, allowIkev2, false,
                     "", "", "", "", "", "", false,
-                    "skip", "", "", false, "", "",
+                    "skip", "", "", false, false, "", "",
                     "");
         }
 

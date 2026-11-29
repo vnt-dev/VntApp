@@ -11,7 +11,7 @@ on:
         required: true
         type: string
       vnt_tag:
-        description: Preferred vnt-dev/vnt tag; falls back to the latest release
+        description: Preferred vnt-dev/vnt tag; defaults to a compatible release
         required: false
         type: string
 
@@ -24,6 +24,7 @@ concurrency:
 
 env:
   VNT_REPOSITORY: vnt-dev/vnt
+  MINIMUM_VNT_TAG: v2.0.13
 
 jobs:
   metadata:
@@ -58,12 +59,15 @@ jobs:
           if gh release view "$requested_vnt_tag" --repo "$VNT_REPOSITORY" >/dev/null 2>&1; then
             vnt_tag="$requested_vnt_tag"
           else
-            echo "VNT release $requested_vnt_tag was not found; using the latest release"
-            vnt_tag="$(gh release view --repo "$VNT_REPOSITORY" --json tagName --jq .tagName)"
-            [[ -n "$vnt_tag" ]] || {
-              echo "No VNT release is available" >&2
-              exit 3
-            }
+            latest_vnt_tag="$(gh release view --repo "$VNT_REPOSITORY" --json tagName --jq .tagName)"
+            if [[ "$latest_vnt_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+                printf '%s\n' "$MINIMUM_VNT_TAG" "$latest_vnt_tag" | sort -V -C; then
+              vnt_tag="$latest_vnt_tag"
+            else
+              gh release view "$MINIMUM_VNT_TAG" --repo "$VNT_REPOSITORY" >/dev/null
+              vnt_tag="$MINIMUM_VNT_TAG"
+            fi
+            echo "VNT release $requested_vnt_tag was not found; using $vnt_tag"
           fi
           version_name="${app_tag#v}"
           {

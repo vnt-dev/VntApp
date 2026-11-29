@@ -6,6 +6,8 @@ public final class VntManager {
     private VntManager() {}
 
     public static boolean init() { return nativeInit(); }
+
+    /** 取消阻塞中的组网启动或运行期等待，由核心在后台清理资源。 */
     public static void destroy() { nativeDestroy(); }
 
     /** Fetches and mutually authenticates the latest configuration for a subscription. */

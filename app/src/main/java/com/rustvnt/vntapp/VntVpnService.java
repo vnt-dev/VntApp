@@ -21,6 +21,7 @@ import com.vnt.RuntimeEvent;
 import com.vnt.VntApi;
 import com.vnt.VntManager;
 import com.vnt.VntNetwork;
+import com.vnt.VirtualIpv6;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.lang.ref.WeakReference;
@@ -58,13 +59,13 @@ public final class VntVpnService extends VpnService {
     private volatile String establishedCidr;
     /** 是否持有 TUN 设备（无网卡模式下运行期变更不走接口重建） */
     private volatile boolean tunActive;
-    private long runtimeGeneration;
+    private volatile int virtualIpv6PrefixLen;
+    private volatile int activeMtu;
     private String activeProfileName;
     private String activeConfigJson;
     private volatile List<String> activeDns = Collections.emptyList();
     private boolean activeAllowIkev2;
     private String activeIp;
-    private int activePrefixLen;
     private List<String> activeSubnetRoutes = Collections.emptyList();
     private final Map<String, VntApi.Traffic> trafficSamples = new HashMap<>();
     private long trafficSampleTime;
@@ -72,7 +73,6 @@ public final class VntVpnService extends VpnService {
     private String activeProfileId;
     private String activeSubscription;
     private String subscriptionInstanceId;
-    private volatile boolean runtimeExitReported;
 
     static VntState state() { return state; }
 
@@ -139,7 +139,7 @@ public final class VntVpnService extends VpnService {
             publish(new VntState(VntState.Status.STOPPING, state.profileId, state.profileName,
                     state.ip, "正在停止，请稍候…", state.allowIkev2,
                     null, null, null, null, null));
-            worker.execute(this::shutdown);
+            cancelAndScheduleShutdown();
             return START_NOT_STICKY;
         }
         if (ACTION_START.equals(action)) {
@@ -165,6 +165,7 @@ public final class VntVpnService extends VpnService {
 
     private void connect(String id, String name, String json, String subscription,
                          String instanceId, String prefetchedSubscriptionConfig) {
+        if (cancellationRequested) return;
         cleanupNative();
         activeProfileId = id;
         activeProfileName = name;
@@ -175,7 +176,12 @@ public final class VntVpnService extends VpnService {
                 "正在连接服务器并注册网络…", activeAllowIkev2,
                 null, null, null, null, null));
         try {
+            if (cancellationRequested) return;
             if (!VntManager.init()) throw new IllegalStateException("Rust 核心初始化失败");
+            if (cancellationRequested) {
+                VntManager.destroy();
+                return;
+            }
             if (activeSubscription != null) {
                 // 预取只用于尽早暴露服务端策略与设备模式；正式启动时 native 会
                 // 重新等待服务端首份信封并按快照合并本地设置
@@ -190,9 +196,9 @@ public final class VntVpnService extends VpnService {
                 json = SubscriptionConfig.runtime(remote, activeSubscription,
                         subscriptionInstanceId).toString();
             }
-            startResolvedInstance(id, name, json);
+            if (!cancellationRequested) startResolvedInstance(id, name, json);
         } catch (Throwable error) {
-            if (cancellationRequested) { shutdown(); return; }
+            if (cancellationRequested) return;
             cleanupNative();
             clearActiveConnection();
             String message = rootMessage(error);
@@ -238,7 +244,6 @@ public final class VntVpnService extends VpnService {
         JSONObject config = new JSONObject(json);
         activeSubnetRoutes = arrayStrings(config.optJSONArray("input"));
         activeAllowIkev2 = config.optBoolean("allow_ikev2", false);
-        long generation = ++runtimeGeneration;
         VntNetwork created = VntManager.createNetwork(json);
         if (created == null) throw new IllegalStateException("Rust 核心无法创建网络实例");
         network = created;
@@ -247,26 +252,29 @@ public final class VntVpnService extends VpnService {
         NetworkResult registered = created.getNetwork();
         if (cancellationRequested) throw new IllegalStateException("启动已取消");
         activeIp = registered.getIp();
-        activePrefixLen = registered.getPrefixLen();
+        virtualIpv6PrefixLen = registered.getVirtualIpv6PrefixLen();
         establishedCidr = registered.toCidr();
 
         if (!created.isNoTun()) {
-            ParcelFileDescriptor established = establishVpn(name, json,
-                    registered.getIp(), registered.getPrefixLen());
-            if (established == null) throw new IllegalStateException("Android 未能建立 VPN 接口");
-            int tunFd = established.detachFd();
-            created.startTun(tunFd);
+            activeMtu = clampMtu(config.optInt("mtu", DEFAULT_MTU));
+            try (ParcelFileDescriptor established = establishVpn(name, config,
+                    registered.getIp(), registered.getPrefixLen())) {
+                if (established == null) throw new IllegalStateException("Android 未能建立 VPN 接口");
+                if (cancellationRequested) return;
+                created.startTun(established.detachFd());
+            }
             tunActive = true;
         }
 
         api = created.getApi();
-        startRuntimeListener(created, generation);
+        if (cancellationRequested) return;
         getSharedPreferences(ACTIVE_PREFS, MODE_PRIVATE).edit()
                 .putString("json", json).apply();
         VntState running = readState(id, name, activeIp);
         publish(running);
         startForeground(NOTIFICATION_ID, notification("已连接 · " + activeIp, true));
         startRefreshing();
+        startRuntimeListener(created, activeSubscription != null);
     }
 
     private static String useBuiltInNat(String json) {
@@ -284,132 +292,110 @@ public final class VntVpnService extends VpnService {
      * cli/web 主循环一致，由 native 侧 RuntimeChangeManager 驱动：订阅连接
      * 与组网实例分离，运行期变更（含重建组网实例）都由管理器内部完成。
      */
-    private void startRuntimeListener(VntNetwork expectedNetwork, long generation) {
+    private void startRuntimeListener(VntNetwork expectedNetwork, boolean managed) {
         Thread listener = new Thread(
-                () -> runRuntimeChangeLoop(expectedNetwork, generation), "vnt-runtime-listener");
+                () -> runRuntimeChangeLoop(expectedNetwork, managed), "vnt-runtime-listener");
         listener.setDaemon(true);
         listener.start();
     }
 
-    private void runRuntimeChangeLoop(VntNetwork expectedNetwork, long generation) {
+    private boolean isCurrentNetwork(VntNetwork expectedNetwork) {
+        return !cancellationRequested && network == expectedNetwork;
+    }
+
+    private void runRuntimeChangeLoop(VntNetwork expectedNetwork, boolean managed) {
         try {
-            while (!cancellationRequested && network == expectedNetwork
-                    && generation == runtimeGeneration) {
+            while (isCurrentNetwork(expectedNetwork)) {
                 RuntimeEvent event = expectedNetwork.nextEvent();
+                if (!isCurrentNetwork(expectedNetwork)) return;
                 if (event.isInstanceStopped()) {
-                    handleRuntimeLoopExit("组网实例已停止");
+                    handleRuntimeLoopExit(expectedNetwork, "组网实例已停止");
                     return;
                 }
                 RuntimeChange change = event.getChange();
                 if (change == null) continue;
                 Log.i("VNT", "运行期变更: " + change);
-                if (!applyRuntimeChange(expectedNetwork, change)) return;
-                Log.i("VNT", "运行期变更已应用");
+                try {
+                    applyRuntimeChange(expectedNetwork, change);
+                    Log.i("VNT", "运行期变更已应用");
+                } catch (Exception error) {
+                    if (!managed) throw error;
+                    if (!isCurrentNetwork(expectedNetwork)) return;
+                    publishRuntimeRecovery(expectedNetwork, rootMessage(error));
+                }
             }
         } catch (Throwable error) {
-            if (!cancellationRequested && network == expectedNetwork) {
+            if (isCurrentNetwork(expectedNetwork)) {
                 Log.w("VNT", "运行期变更循环失败: " + rootMessage(error));
-                handleRuntimeLoopExit(rootMessage(error));
+                handleRuntimeLoopExit(expectedNetwork, rootMessage(error));
             }
         }
     }
 
     /**
      * 按快照自带标志应用一次运行期变更：需要新接口时先建立再携带 fd 应用，
-     * 否则原地应用。返回 false 表示变更循环应结束（已按意外退出处理）。
+     * 否则原地应用。每个快照只提交一次。
      */
-    private boolean applyRuntimeChange(VntNetwork expectedNetwork, RuntimeChange change) {
-        try {
-            if (expectedNetwork != network) return false;
-            // 低于核心 MTU 下限的快照会被 native 拒绝：先本地拦截，避免白白重建接口
-            Integer snapshotMtu = change.getMtu();
-            if (snapshotMtu != null && snapshotMtu < MIN_MTU) {
-                handleRuntimeLoopExit("快照 MTU " + snapshotMtu + " 低于下限 " + MIN_MTU);
-                return false;
-            }
-            // 无网卡模式下两个标志都不走接口重建：组网实例由 native 内部重建
-            boolean needsInterface = tunActive
-                    && (change.isVpnRebuild() || change.isInstanceRebuild());
-            if (needsInterface) {
-                String cidr = change.getIp() != null ? change.getIp() : establishedCidr;
-                int mtu = change.getMtu() != null ? change.getMtu() : configuredMtu();
-                ParcelFileDescriptor replacement = establishVpnForChange(cidr, mtu,
-                        change.getRoutes(), change.getDns());
-                if (replacement == null) throw new IllegalStateException("Android 未能重建 VPN 接口");
-                int fd = replacement.detachFd();
-                establishedCidr = cidr;
-                ChangeApplyResult result = expectedNetwork.applyRuntimeChange(fd);
-                if (result.isApplied()) {
-                    commitRuntimeChangeApplied(cidr);
-                    return true;
-                }
-                handleRuntimeLoopExit("携带新接口后仍未应用：" + result);
-                return false;
-            }
-            ChangeApplyResult result = expectedNetwork.applyRuntimeChange();
-            if (result.isApplied()) {
-                refreshRuntimeApi();
-                publishRuntimeState();
-                return true;
-            }
-            if (tunActive && (result.isNeedFd() || result.isRebuild())) {
-                // 未按 nextEvent 的标志重建接口：按快照参数补一次，携带 fd 应用
-                String cidr = change.getIp() != null ? change.getIp() : establishedCidr;
-                int mtu = change.getMtu() != null ? change.getMtu() : configuredMtu();
-                ParcelFileDescriptor replacement = establishVpnForChange(cidr, mtu,
-                        change.getRoutes(), change.getDns());
-                if (replacement == null) throw new IllegalStateException("Android 未能重建 VPN 接口");
-                int fd = replacement.detachFd();
-                establishedCidr = cidr;
-                ChangeApplyResult retry = expectedNetwork.applyRuntimeChange(fd);
-                if (retry.isApplied()) {
-                    commitRuntimeChangeApplied(cidr);
-                    return true;
-                }
-                handleRuntimeLoopExit("携带新接口后仍未应用：" + retry);
-                return false;
-            }
-            handleRuntimeLoopExit("运行期变更未能应用：" + result);
-            return false;
-        } catch (Throwable error) {
-            handleRuntimeLoopExit(rootMessage(error));
-            return false;
-        }
-    }
+    private void applyRuntimeChange(VntNetwork expectedNetwork, RuntimeChange change) throws Exception {
+        Integer snapshotMtu = change.getMtu();
+        if (snapshotMtu != null) VntConfigStore.Profile.validateMtu(snapshotMtu);
 
-    /** 接口/实例重建后刷新对外状态：虚拟 IP、查询接口、通知。 */
-    private void commitRuntimeChangeApplied(String cidr) {
-        if (cidr != null && !cidr.isBlank()) {
+        boolean needsInterface = tunActive && (change.isVpnRebuild() || change.isInstanceRebuild());
+        ChangeApplyResult result;
+        String cidr = change.getIp() != null ? change.getIp() : establishedCidr;
+        List<String> dns = activeDns;
+        int mtu = snapshotMtu != null ? snapshotMtu : activeMtu;
+        if (needsInterface) {
+            List<String> snapshotDns = change.getDns();
             String[] parts = cidr.split("/", 2);
-            activeIp = parts[0];
-            if (parts.length == 2) {
-                try {
-                    activePrefixLen = Integer.parseInt(parts[1]);
-                } catch (NumberFormatException ignored) { }
+            int prefixLen = Integer.parseInt(parts[1]);
+            Builder builder = vpnBuilder(activeProfileName, new JSONObject(activeConfigJson),
+                    parts[0], prefixLen, mtu);
+            dns = addVpnDnsServers(builder, snapshotDns == null ? activeDns : snapshotDns);
+            for (VpnRouteSet.Route route : VpnRouteSet.rebuild(parts[0], prefixLen, change.getRoutes())) {
+                addRoute(builder, route.address(), route.prefix());
             }
+            try (ParcelFileDescriptor replacement = builder.establish()) {
+                if (replacement == null) throw new IllegalStateException("Android 未能重建 VPN 接口");
+                if (!isCurrentNetwork(expectedNetwork)) return;
+                result = expectedNetwork.applyRuntimeChange(replacement.detachFd());
+            }
+        } else {
+            result = expectedNetwork.applyRuntimeChange();
         }
-        refreshRuntimeApi();
-        publishRuntimeState();
+        if (!result.isApplied()) throw new IllegalStateException("运行期变更未能应用：" + result);
+        if (!isCurrentNetwork(expectedNetwork)) return;
+        if (needsInterface) {
+            establishedCidr = cidr;
+            activeDns = dns;
+            activeMtu = mtu;
+            activeIp = cidr.substring(0, cidr.indexOf('/'));
+        }
+        api = expectedNetwork.getApi();
+        publishRuntimeState(expectedNetwork);
     }
 
-    /** 实例可能被内部重建，重新取查询接口（对应 cli 的 ipc.publish）。 */
-    private void refreshRuntimeApi() {
-        VntNetwork current = network;
-        if (current == null) return;
-        try {
-            api = current.getApi();
-        } catch (Throwable error) {
-            Log.w("VNT", "刷新查询接口失败: " + rootMessage(error));
-        }
-    }
-
-    private void publishRuntimeState() {
+    private void publishRuntimeRecovery(VntNetwork expectedNetwork, String reason) {
+        Log.w("VNT", "订阅变更失败，等待下一次更新: " + reason);
         try {
             worker.execute(() -> {
-                if (cancellationRequested) return;
+                if (!isCurrentNetwork(expectedNetwork)) return;
+                String message = "订阅变更失败，等待下一次更新：" + reason;
+                publish(new VntState(VntState.Status.STARTING, activeProfileId, activeProfileName,
+                        null, message, activeAllowIkev2, null, null, null, null, null));
+                startForeground(NOTIFICATION_ID, notification(message, false));
+            });
+        } catch (RejectedExecutionException ignored) { }
+    }
+
+    private void publishRuntimeState(VntNetwork expectedNetwork) {
+        try {
+            worker.execute(() -> {
+                if (!isCurrentNetwork(expectedNetwork)) return;
                 try {
                     publish(readState(activeProfileId, activeProfileName, activeIp));
                     startForeground(NOTIFICATION_ID, notification("已连接 · " + activeIp, true));
+                    startRefreshing();
                 } catch (Throwable error) {
                     Log.w("VNT", "刷新运行期变更后的状态失败: " + rootMessage(error));
                 }
@@ -418,13 +404,10 @@ public final class VntVpnService extends VpnService {
     }
 
     /** 变更循环意外结束（实例自行停止或应用失败）：报告错误并停止服务。 */
-    private void handleRuntimeLoopExit(String reason) {
-        if (runtimeExitReported) return;
-        runtimeExitReported = true;
-        if (cancellationRequested) return;
+    private void handleRuntimeLoopExit(VntNetwork expectedNetwork, String reason) {
         try {
             worker.execute(() -> {
-                if (cancellationRequested) return;
+                if (!isCurrentNetwork(expectedNetwork)) return;
                 String profileId = activeProfileId;
                 String profileName = activeProfileName;
                 cleanupNative();
@@ -444,14 +427,9 @@ public final class VntVpnService extends VpnService {
         catch (Throwable ignored) { }
     }
 
-    private ParcelFileDescriptor establishVpn(String name, String json, String ip, int prefixLen)
+    private ParcelFileDescriptor establishVpn(String name, JSONObject config, String ip, int prefixLen)
             throws Exception {
-        JSONObject config = new JSONObject(json);
-        Builder builder = new Builder()
-                .setSession(sessionName(name, config))
-                .setMtu(clampMtu(config.optInt("mtu", DEFAULT_MTU)))
-                .addAddress(ip, prefixLen);
-        builder.addDisallowedApplication(getPackageName());
+        Builder builder = vpnBuilder(name, config, ip, prefixLen, activeMtu);
         List<String> dns = addVpnDnsServers(builder, arrayStrings(config.optJSONArray("dns")));
         for (VpnRouteSet.Route route : VpnRouteSet.build(ip, prefixLen,
                 arrayStrings(config.optJSONArray("output")),
@@ -463,27 +441,19 @@ public final class VntVpnService extends VpnService {
         return established;
     }
 
-    /** 按运行期快照参数重建 VPN 接口（完整入站路由以快照为准）。 */
-    private ParcelFileDescriptor establishVpnForChange(String cidr, int mtu, List<String> routes,
-                                                       List<String> snapshotDns)
+    private Builder vpnBuilder(String name, JSONObject config, String ip, int prefixLen, int mtu)
             throws Exception {
-        String[] parts = cidr.split("/", 2);
-        String ip = parts[0];
-        int prefixLen = parts.length == 2 ? Integer.parseInt(parts[1]) : 24;
-        JSONObject config = activeConfigJson == null || activeConfigJson.isBlank()
-                ? new JSONObject() : new JSONObject(activeConfigJson);
         Builder builder = new Builder()
-                .setSession(sessionName(activeProfileName, config))
-                .setMtu(clampMtu(mtu))
+                .setSession(sessionName(name, config))
+                .setMtu(mtu)
                 .addAddress(ip, prefixLen);
-        builder.addDisallowedApplication(getPackageName());
-        List<String> dns = addVpnDnsServers(builder, snapshotDns == null ? activeDns : snapshotDns);
-        for (VpnRouteSet.Route route : VpnRouteSet.rebuild(ip, prefixLen, routes)) {
-            addRoute(builder, route.address(), route.prefix());
+        if (virtualIpv6PrefixLen > 0) {
+            builder.addAddress(VirtualIpv6.address(ip), virtualIpv6PrefixLen);
+            builder.addRoute(VirtualIpv6.NETWORK, virtualIpv6PrefixLen);
+            builder.addRoute("ff00::", 8);
         }
-        ParcelFileDescriptor established = builder.establish();
-        if (established != null) activeDns = dns;
-        return established;
+        builder.addDisallowedApplication(getPackageName());
+        return builder;
     }
 
     /** VPN 接口会话名：配置的 tun_name 优先，否则 "VNT · 配置名"。 */
@@ -491,15 +461,6 @@ public final class VntVpnService extends VpnService {
         String session = config == null ? "" : config.optString("tun_name", "").trim();
         if (session.isEmpty()) session = "VNT · " + (name == null || name.isBlank() ? "VNT" : name);
         return session;
-    }
-
-    private int configuredMtu() {
-        try {
-            if (activeConfigJson != null && !activeConfigJson.isBlank()) {
-                return new JSONObject(activeConfigJson).optInt("mtu", DEFAULT_MTU);
-            }
-        } catch (Exception ignored) { }
-        return DEFAULT_MTU;
     }
 
     private static int clampMtu(int mtu) { return Math.max(MIN_MTU, Math.min(9000, mtu)); }
@@ -527,7 +488,8 @@ public final class VntVpnService extends VpnService {
         VntApi.NetworkInfo network = api.getNetwork();
         List<String> tunnelListenAddresses = api.getTunnelListenAddresses();
         return new VntState(VntState.Status.RUNNING, id, name, ip,
-                "", activeAllowIkev2, clients, servers, routes, nat, network, tunnelListenAddresses, activeDns);
+                "", activeAllowIkev2, clients, servers, routes, nat, network, tunnelListenAddresses,
+                activeDns, tunActive);
     }
 
     private synchronized List<VntApi.ClientInfo> withTrafficSpeeds(List<VntApi.ClientInfo> clients) {
@@ -587,7 +549,7 @@ public final class VntVpnService extends VpnService {
         activeAllowIkev2 = false;
         activeSubscription = null;
         subscriptionInstanceId = null;
-        runtimeExitReported = false;
+        virtualIpv6PrefixLen = 0;
     }
 
     private void stopCurrentInstance() {
@@ -600,7 +562,6 @@ public final class VntVpnService extends VpnService {
             network = null;
         }
         activeIp = null;
-        activePrefixLen = 0;
         activeSubnetRoutes = Collections.emptyList();
     }
 
@@ -682,9 +643,18 @@ public final class VntVpnService extends VpnService {
         return message == null || message.isBlank() ? cursor.getClass().getSimpleName() : message;
     }
 
-    @Override public void onRevoke() { shutdown(); }
+    private void cancelAndScheduleShutdown() {
+        cancellationRequested = true;
+        // The service worker may be blocked inside nativeCreateNetwork or nativeGetNetwork.
+        try { VntManager.destroy(); } catch (Throwable ignored) { }
+        worker.execute(this::shutdown);
+    }
+
+    @Override public void onRevoke() { cancelAndScheduleShutdown(); }
 
     @Override public void onDestroy() {
+        cancellationRequested = true;
+        try { VntManager.destroy(); } catch (Throwable ignored) { }
         cleanupNative();
         if (instance.get() == this) instance.clear();
         if (worker != null) worker.shutdownNow();

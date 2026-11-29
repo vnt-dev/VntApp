@@ -10,11 +10,11 @@ import org.json.JSONObject;
  *   <li>{@code applied} — 快照已应用（纯策略/服务器变更原地生效，或网卡
  *       相关变更已按新接口重建）</li>
  *   <li>{@code need_fd} — 虚拟地址或 MTU 变化但未携带新 fd，宿主需要用
- *       快照里的 IP/MTU 重建 VPN 接口后携带新 fd 重试；error 说明原因</li>
+ *       快照里的 IP/MTU 重建 VPN 接口并提交新 fd；error 说明原因</li>
  *   <li>{@code rebuild} — 快照包含只能重建实例生效的字段（密码/出口网卡
- *       等），宿主同样需要用快照参数重建 VPN 接口并携带新 fd 重试，组网
+ *       等），宿主同样需要用快照参数重建 VPN 接口并提交新 fd，组网
  *       实例由 native 内部重建</li>
- * </ul>
+ * </ul>当前快照已被核心消费，处理方式应由 nextEvent 的标志提前决定。
  */
 public final class ChangeApplyResult {
 

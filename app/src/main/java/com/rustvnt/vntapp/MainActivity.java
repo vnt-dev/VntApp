@@ -435,6 +435,9 @@ public final class MainActivity extends AppCompatActivity {
         VntApi.NetworkInfo network = current.network;
         detailRow(card, "虚拟 IP / 掩码", network == null ? current.ip == null ? "-" : current.ip
                 : network.ip() + " / " + network.prefixLen());
+        if (current.vpnActive && network != null && network.virtualIpv6() != null) {
+            detailRow(card, "虚拟 IPv6", network.virtualIpv6() + "/" + network.virtualIpv6PrefixLen());
+        }
         detailRow(card, "网关", network == null ? "-" : network.gateway());
         detailRow(card, "网络编号", config.optString("network_code", "-"));
         detailRow(card, "MTU", String.valueOf(config.optInt("mtu", 1380)));
@@ -987,6 +990,9 @@ public final class MainActivity extends AppCompatActivity {
                 "格式：协议://本地监听地址-出口虚拟IP-最终目标地址；协议为 tcp 或 udp。");
         CheckBox allowMapping = toggle(portMap, "允许作为映射出口", "允许其他设备使用本机作跳板",
                 "只应在受信任的虚拟网络中开启。", config.optBoolean("allow_mapping"));
+        CheckBox allowReverseProxy = toggle(portMap, "允许服务端反向代理", "默认关闭",
+                "允许接入的 VNT 服务端将其监听端口的流量转发到本机或本机可达的内网服务。",
+                config.optBoolean("allow_reverse_proxy"));
 
         LinearLayout deviceSection = section(form, "设备配置", false);
         EditText device = field(deviceSection, "设备名称", config.optString("device_name", Build.MODEL), false,
@@ -1115,7 +1121,8 @@ public final class MainActivity extends AppCompatActivity {
                         fec.isChecked(), noPunch.isChecked(), noBroadcast.isChecked(), allowIkev2.isChecked(), noTun.isChecked(),
                         peerAddresses.joined(), turns.joined(), punchModels.joined(), outputRoutes.joined(), inputRoutes.joined(),
                         subnetMappings.joined(), autoSyncSubnet.isChecked(), certValue,
-                        tunnelPort.getText().toString(), portMappings.joined(), allowMapping.isChecked(), udpStuns.joined(), tcpStuns.joined(),
+                        tunnelPort.getText().toString(), portMappings.joined(), allowMapping.isChecked(),
+                        allowReverseProxy.isChecked(), udpStuns.joined(), tcpStuns.joined(),
                         dnsServers.joined());
                 if (existing != null) profile = profile.withId(existing.id);
                 store.save(profile);
